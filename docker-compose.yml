@@ -1,0 +1,16 @@
+services:
+  studyboard:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      PORT: "3000"
+      DB_PATH: "/data/studyboard.db"
+      SECURE_COOKIES: "false" # set to "true" behind HTTPS
+      ROOM_TTL_HOURS: "0"     # set e.g. 168 to auto-delete inactive rooms after 7 days
+    volumes:
+      - studyboard_data:/data
+
+volumes:
+  studyboard_data:

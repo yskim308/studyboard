@@ -54,9 +54,10 @@ type Room struct {
 	mgr  *Manager
 	snap model.RoomSnapshot
 
-	clients  map[string]*Client
-	cursors  map[string]Cursor
-	lapTimer *time.Timer
+	clients   map[string]*Client
+	cursors   map[string]Cursor
+	lapTimer  *time.Timer
+	idleTimer *time.Timer
 
 	register   chan *Client
 	unregister chan *Client
@@ -136,6 +137,7 @@ func (r *Room) run() {
 	for {
 		select {
 		case c := <-r.register:
+			r.cancelIdleTimer()
 			r.clients[c.id] = c
 			r.snap.OnlineIDs = r.onlineIDs()
 			r.snap.ServerNow = time.Now().UnixMilli()
@@ -159,6 +161,7 @@ func (r *Room) run() {
 				r.broadcast("presence:update", map[string]any{
 					"onlineIds": r.snap.OnlineIDs,
 				}, "")
+				r.maybeScheduleIdleEvict()
 			}
 
 		case msg := <-r.incoming:
@@ -169,6 +172,7 @@ func (r *Room) run() {
 
 		case <-r.stopCh:
 			r.cancelTimer()
+			r.cancelIdleTimer()
 			for id, c := range r.clients {
 				delete(r.clients, id)
 				close(c.send)
@@ -719,6 +723,31 @@ func (r *Room) cancelTimer() {
 	}
 }
 
+func (r *Room) cancelIdleTimer() {
+	if r.idleTimer != nil {
+		r.idleTimer.Stop()
+		r.idleTimer = nil
+	}
+}
+
+func (r *Room) maybeScheduleIdleEvict() {
+	if len(r.clients) > 0 || r.snap.Room.Timer.Status == "running" {
+		r.cancelIdleTimer()
+		return
+	}
+	if r.idleTimer != nil {
+		return
+	}
+	r.idleTimer = time.AfterFunc(2*time.Minute, func() {
+		r.do(func() {
+			if len(r.clients) == 0 && r.snap.Room.Timer.Status != "running" {
+				r.mgr.evict(r.snap.Room.Code, r)
+				r.stopRoom()
+			}
+		})
+	})
+}
+
 func (r *Room) scheduleTimer(d time.Duration) {
 	r.cancelTimer()
 	if d < 0 {
@@ -755,6 +784,7 @@ func (r *Room) finishCurrentLap() {
 		"lap":       lap,
 		"serverNow": now,
 	}, "")
+	r.maybeScheduleIdleEvict()
 }
 
 func (r *Room) handleTimerAction(c *Client, raw json.RawMessage) {

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -69,6 +70,25 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if ttlHours, err := strconv.Atoi(os.Getenv("ROOM_TTL_HOURS")); err == nil && ttlHours > 0 {
+		ttl := time.Duration(ttlHours) * time.Hour
+		logger.Info("room TTL cleanup enabled", "ttl", ttl.String())
+		go func() {
+			ticker := time.NewTicker(time.Hour)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					if n, err := store.CleanupExpiredRooms(ttl); err == nil && n > 0 {
+						logger.Info("cleaned expired rooms", "count", n)
+					}
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+	}
 
 	go func() {
 		logger.Info("studyboard listening", "addr", addr, "db", dbPath)

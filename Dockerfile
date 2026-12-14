@@ -7,9 +7,10 @@ COPY client/ ./
 RUN npm run build
 
 # Stage 2: Build Go single binary with embedded frontend
-FROM golang:1.25-alpine AS server-builder
+FROM golang:1.26-alpine AS server-builder
 WORKDIR /src
-COPY go.mod ./
+COPY go.mod go.sum ./
+RUN go mod download
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 COPY --from=client-builder /src/internal/webui/dist ./internal/webui/dist
@@ -20,5 +21,7 @@ FROM alpine:3.21
 RUN apk add --no-cache ca-certificates
 WORKDIR /app
 COPY --from=server-builder /out/studyboard /usr/local/bin/studyboard
+ENV DB_PATH=/data/studyboard.db
+VOLUME ["/data"]
 EXPOSE 3000
 ENTRYPOINT ["studyboard"]

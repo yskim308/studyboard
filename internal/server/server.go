@@ -20,21 +20,23 @@ import (
 )
 
 type Server struct {
-	store  *db.Store
-	auth   *auth.Manager
-	hub    *hub.Manager
-	logger *slog.Logger
-	mux    *http.ServeMux
+	store      *db.Store
+	auth       *auth.Manager
+	hub        *hub.Manager
+	createLim  *rateLimiter
+	logger     *slog.Logger
+	mux        *http.ServeMux
 }
 
 // New builds the HTTP handler with API, WebSocket, and embedded SPA routes.
 func New(store *db.Store, authMgr *auth.Manager, hubMgr *hub.Manager, staticFS fs.FS, logger *slog.Logger) http.Handler {
 	s := &Server{
-		store:  store,
-		auth:   authMgr,
-		hub:    hubMgr,
-		logger: logger,
-		mux:    http.NewServeMux(),
+		store:     store,
+		auth:      authMgr,
+		hub:       hubMgr,
+		createLim: newRateLimiter(20, time.Hour),
+		logger:    logger,
+		mux:       http.NewServeMux(),
 	}
 
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
@@ -67,6 +69,10 @@ type createRoomReq struct {
 }
 
 func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
+	if !s.createLim.allow(clientIP(r)) {
+		writeErr(w, http.StatusTooManyRequests, "rate_limited", "Too many rooms created recently. Try again in a bit.")
+		return
+	}
 	var req createRoomReq
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_body", "Invalid JSON payload.")
