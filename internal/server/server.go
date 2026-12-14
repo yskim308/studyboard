@@ -11,23 +11,28 @@ import (
 	"strings"
 	"time"
 
+	"github.com/coder/websocket"
+
 	"studyboard/internal/auth"
 	"studyboard/internal/db"
+	"studyboard/internal/hub"
 	"studyboard/internal/model"
 )
 
 type Server struct {
 	store  *db.Store
 	auth   *auth.Manager
+	hub    *hub.Manager
 	logger *slog.Logger
 	mux    *http.ServeMux
 }
 
-// New builds the HTTP handler with API routes and embedded SPA static serving.
-func New(store *db.Store, authMgr *auth.Manager, staticFS fs.FS, logger *slog.Logger) http.Handler {
+// New builds the HTTP handler with API, WebSocket, and embedded SPA routes.
+func New(store *db.Store, authMgr *auth.Manager, hubMgr *hub.Manager, staticFS fs.FS, logger *slog.Logger) http.Handler {
 	s := &Server{
 		store:  store,
 		auth:   authMgr,
+		hub:    hubMgr,
 		logger: logger,
 		mux:    http.NewServeMux(),
 	}
@@ -37,6 +42,7 @@ func New(store *db.Store, authMgr *auth.Manager, staticFS fs.FS, logger *slog.Lo
 	s.mux.HandleFunc("POST /api/rooms", s.handleCreateRoom)
 	s.mux.HandleFunc("GET /api/rooms/{code}", s.handleGetRoom)
 	s.mux.HandleFunc("POST /api/rooms/{code}/join", s.handleJoinRoom)
+	s.mux.HandleFunc("GET /ws/rooms/{code}", s.handleRoomWS)
 	s.mux.Handle("GET /", spaHandler(staticFS))
 
 	return requestLogger(logger, s.mux)
@@ -80,12 +86,13 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	me, _, err := s.store.UpsertParticipant(room.Code, uid, name, req.Color)
+	me, card, err := s.store.UpsertParticipant(room.Code, uid, name, req.Color)
 	if err != nil {
 		s.logger.Error("upsert creator", "err", err)
 		writeErr(w, http.StatusInternalServerError, "join_failed", "Couldn't join new room.")
 		return
 	}
+	s.hub.NotifyJoin(room.Code, me, card)
 
 	snap, err := s.store.LoadSnapshot(room.Code)
 	if err != nil {
@@ -170,12 +177,13 @@ func (s *Server) handleJoinRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	me, _, err := s.store.UpsertParticipant(room.Code, uid, name, model.SanitizeColor(req.Color))
+	me, card, err := s.store.UpsertParticipant(room.Code, uid, name, model.SanitizeColor(req.Color))
 	if err != nil {
 		s.logger.Error("join room", "err", err)
 		writeErr(w, http.StatusInternalServerError, "join_failed", "Couldn't join room.")
 		return
 	}
+	s.hub.NotifyJoin(room.Code, me, card)
 
 	snap, err := s.store.LoadSnapshot(room.Code)
 	if err != nil {
@@ -188,6 +196,42 @@ func (s *Server) handleJoinRoom(w http.ResponseWriter, r *http.Request) {
 		"me":       me,
 		"snapshot": snap,
 	})
+}
+
+func (s *Server) handleRoomWS(w http.ResponseWriter, r *http.Request) {
+	code := db.CanonicalCode(r.PathValue("code"))
+	uid := s.auth.UserID(r)
+	if uid == "" {
+		writeErr(w, http.StatusUnauthorized, "unauthorized", "Join the room first.")
+		return
+	}
+
+	blocked, err := s.store.IsBlocked(code, uid)
+	if err != nil || blocked {
+		writeErr(w, http.StatusForbidden, "blocked", "The host removed you from this room.")
+		return
+	}
+
+	roomHub, err := s.hub.GetOrLoad(code)
+	if errors.Is(err, db.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "not_found", "Room does not exist.")
+		return
+	}
+	if err != nil {
+		s.logger.Error("load room hub", "code", code, "err", err)
+		writeErr(w, http.StatusInternalServerError, "room_error", "Couldn't open room.")
+		return
+	}
+
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+	})
+	if err != nil {
+		return
+	}
+	defer func() { _ = conn.CloseNow() }()
+
+	roomHub.ServeClient(r.Context(), uid, conn)
 }
 
 func decodeJSON(r *http.Request, dst any) error {
@@ -212,7 +256,7 @@ func spaHandler(staticFS fs.FS) http.Handler {
 	fileServer := http.FileServer(http.FS(staticFS))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/api" {
+		if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/ws/") {
 			http.NotFound(w, r)
 			return
 		}
@@ -230,7 +274,6 @@ func spaHandler(staticFS fs.FS) http.Handler {
 			}
 		}
 
-		// SPA fallback: serve index.html for client-side routes.
 		idx, err := staticFS.Open("index.html")
 		if err != nil {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -253,6 +296,11 @@ type statusRecorder struct {
 func (s *statusRecorder) WriteHeader(code int) {
 	s.status = code
 	s.ResponseWriter.WriteHeader(code)
+}
+
+// Unwrap lets http.ResponseController / websocket.Accept access the underlying Hijacker.
+func (s *statusRecorder) Unwrap() http.ResponseWriter {
+	return s.ResponseWriter
 }
 
 func requestLogger(logger *slog.Logger, next http.Handler) http.Handler {

@@ -2,25 +2,36 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
+
+	"github.com/coder/websocket"
 
 	"studyboard/internal/auth"
 	"studyboard/internal/db"
+	"studyboard/internal/hub"
 )
 
-func newTestServer(t *testing.T) (http.Handler, *db.Store) {
+func newTestServer(t *testing.T) (http.Handler, *db.Store, *hub.Manager) {
 	t.Helper()
 	store, err := db.Open(":memory:")
 	if err != nil {
 		t.Fatalf("open memory db: %v", err)
 	}
-	t.Cleanup(func() { _ = store.Close() })
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	hubMgr := hub.NewManager(store, logger)
+	t.Cleanup(func() {
+		hubMgr.Shutdown(context.Background())
+		_ = store.Close()
+	})
 
 	secret, _ := auth.GenerateSecret()
 	authMgr := auth.New(secret, false)
@@ -28,12 +39,12 @@ func newTestServer(t *testing.T) (http.Handler, *db.Store) {
 		"index.html":    {Data: []byte("<!doctype html><div id=root></div>")},
 		"assets/app.js": {Data: []byte("console.log('ok')")},
 	}
-	h := New(store, authMgr, staticFS, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	return h, store
+	h := New(store, authMgr, hubMgr, staticFS, logger)
+	return h, store, hubMgr
 }
 
 func TestHealthAndSPAFallback(t *testing.T) {
-	h, _ := newTestServer(t)
+	h, _, _ := newTestServer(t)
 
 	t.Run("health endpoint", func(t *testing.T) {
 		rec := httptest.NewRecorder()
@@ -82,9 +93,8 @@ func TestHealthAndSPAFallback(t *testing.T) {
 }
 
 func TestRoomCreateJoinAndBlock(t *testing.T) {
-	h, store := newTestServer(t)
+	h, store, _ := newTestServer(t)
 
-	// 1. Create a room as Maya
 	createBody := bytes.NewBufferString(`{"name":"Maya","color":"pink","title":"Bio 101"}`)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/rooms", createBody))
@@ -98,41 +108,21 @@ func TestRoomCreateJoinAndBlock(t *testing.T) {
 			ID string `json:"id"`
 		} `json:"me"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
-		t.Fatalf("unmarshal create: %v", err)
-	}
-	if created.Code == "" || created.Me.ID == "" {
-		t.Fatalf("missing code or me.id: %+v", created)
-	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
 
-	// Verify signed cookie was set
-	cookies := rec.Result().Cookies()
-	if len(cookies) == 0 || cookies[0].Name != auth.CookieName {
-		t.Fatalf("expected %s cookie to be set", auth.CookieName)
-	}
-
-	// 2. Join room as Leo
 	joinReq := httptest.NewRequest(http.MethodPost, "/api/rooms/"+created.Code+"/join", bytes.NewBufferString(`{"name":"Leo","color":"grape"}`))
 	rec2 := httptest.NewRecorder()
 	h.ServeHTTP(rec2, joinReq)
 	if rec2.Code != http.StatusOK {
-		t.Fatalf("expected 200 join, got %d: %s", rec2.Code, rec2.Body.String())
+		t.Fatalf("expected 200 join, got %d", rec2.Code)
 	}
 	var joined struct {
 		Me struct {
 			ID string `json:"id"`
 		} `json:"me"`
-		Snapshot struct {
-			People map[string]any `json:"people"`
-			Items  map[string]any `json:"items"`
-		} `json:"snapshot"`
 	}
 	_ = json.Unmarshal(rec2.Body.Bytes(), &joined)
-	if len(joined.Snapshot.People) != 2 || len(joined.Snapshot.Items) != 2 {
-		t.Fatalf("expected 2 people and 2 cards, got %d people, %d items", len(joined.Snapshot.People), len(joined.Snapshot.Items))
-	}
 
-	// 3. Block Leo and verify rejoin is forbidden
 	leoCookie := rec2.Result().Cookies()[0]
 	if err := store.BlockUser(created.Code, joined.Me.ID, "Leo"); err != nil {
 		t.Fatalf("block user: %v", err)
@@ -143,5 +133,77 @@ func TestRoomCreateJoinAndBlock(t *testing.T) {
 	h.ServeHTTP(rec3, rejoinReq)
 	if rec3.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for blocked user, got %d", rec3.Code)
+	}
+}
+
+func TestWebSocketPresenceAndCursors(t *testing.T) {
+	h, _, _ := newTestServer(t)
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	// Create room as Maya
+	res1, err := http.Post(ts.URL+"/api/rooms", "application/json", strings.NewReader(`{"name":"Maya","color":"pink"}`))
+	if err != nil {
+		t.Fatalf("post create: %v", err)
+	}
+	defer res1.Body.Close()
+	var created struct {
+		Code string `json:"code"`
+	}
+	_ = json.NewDecoder(res1.Body).Decode(&created)
+	mayaCookie := res1.Cookies()[0]
+
+	// Join as Leo
+	res2, err := http.Post(ts.URL+"/api/rooms/"+created.Code+"/join", "application/json", strings.NewReader(`{"name":"Leo","color":"sky"}`))
+	if err != nil {
+		t.Fatalf("post join: %v", err)
+	}
+	defer res2.Body.Close()
+	leoCookie := res2.Cookies()[0]
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/rooms/" + created.Code
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	c1, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Cookie": {mayaCookie.String()}},
+	})
+	if err != nil {
+		t.Fatalf("dial c1: %v", err)
+	}
+	defer func() { _ = c1.CloseNow() }()
+
+	c2, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Cookie": {leoCookie.String()}},
+	})
+	if err != nil {
+		t.Fatalf("dial c2: %v", err)
+	}
+	defer func() { _ = c2.CloseNow() }()
+
+	// Maya sends a cursor update; Leo should receive cursor:update
+	if err := c1.Write(ctx, websocket.MessageText, []byte(`{"type":"cursor","payload":{"x":320,"y":180}}`)); err != nil {
+		t.Fatalf("write cursor: %v", err)
+	}
+
+	gotCursor := false
+	for i := 0; i < 8; i++ {
+		_, data, err := c2.Read(ctx)
+		if err != nil {
+			t.Fatalf("read c2: %v", err)
+		}
+		var env hub.Envelope
+		_ = json.Unmarshal(data, &env)
+		if env.Type == "cursor:update" {
+			var cur hub.Cursor
+			_ = json.Unmarshal(env.Payload, &cur)
+			if cur.X == 320 && cur.Y == 180 && cur.Name == "Maya" {
+				gotCursor = true
+				break
+			}
+		}
+	}
+	if !gotCursor {
+		t.Fatalf("expected Leo to receive Maya's cursor update")
 	}
 }

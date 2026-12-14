@@ -13,6 +13,7 @@ import (
 
 	"studyboard/internal/auth"
 	"studyboard/internal/db"
+	"studyboard/internal/hub"
 	"studyboard/internal/server"
 	"studyboard/internal/webui"
 )
@@ -49,6 +50,7 @@ func main() {
 
 	secureCookies := os.Getenv("SECURE_COOKIES") == "true"
 	authMgr := auth.New(secret, secureCookies)
+	hubMgr := hub.NewManager(store, logger)
 
 	addr := os.Getenv("ADDR")
 	if addr == "" {
@@ -61,7 +63,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           server.New(store, authMgr, webui.DistFS(), logger),
+		Handler:           server.New(store, authMgr, hubMgr, webui.DistFS(), logger),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -81,6 +83,7 @@ func main() {
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	hubMgr.Shutdown(shutdownCtx)
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		logger.Error("shutdown error", "err", err)
 	}

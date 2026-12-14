@@ -108,6 +108,7 @@ export interface JoinResponse {
 }
 
 export interface CursorState {
+  connId: string;
   uid: string;
   name: string;
   color: ColorKey;
