@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -10,12 +11,44 @@ import (
 	"syscall"
 	"time"
 
+	"studyboard/internal/auth"
+	"studyboard/internal/db"
 	"studyboard/internal/server"
 	"studyboard/internal/webui"
 )
 
 func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
+
+	dbPath := os.Getenv("DB_PATH")
+	if dbPath == "" {
+		dbPath = "studyboard.db"
+	}
+
+	store, err := db.Open(dbPath)
+	if err != nil {
+		logger.Error("open database", "path", dbPath, "err", err)
+		os.Exit(1)
+	}
+	defer func() { _ = store.Close() }()
+
+	var secret []byte
+	if envSec := os.Getenv("STUDYBOARD_SECRET"); envSec != "" {
+		if b, err := hex.DecodeString(envSec); err == nil && len(b) >= 32 {
+			secret = b
+		} else {
+			secret = []byte(envSec)
+		}
+	} else {
+		secret, err = store.GetOrCreateSecret()
+		if err != nil {
+			logger.Error("load cookie secret", "err", err)
+			os.Exit(1)
+		}
+	}
+
+	secureCookies := os.Getenv("SECURE_COOKIES") == "true"
+	authMgr := auth.New(secret, secureCookies)
 
 	addr := os.Getenv("ADDR")
 	if addr == "" {
@@ -28,7 +61,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           server.New(webui.DistFS(), logger),
+		Handler:           server.New(store, authMgr, webui.DistFS(), logger),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -36,7 +69,7 @@ func main() {
 	defer stop()
 
 	go func() {
-		logger.Info("studyboard listening", "addr", addr)
+		logger.Info("studyboard listening", "addr", addr, "db", dbPath)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("server error", "err", err)
 			os.Exit(1)

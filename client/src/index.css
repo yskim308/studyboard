@@ -3,17 +3,38 @@
 :root {
   color-scheme: light dark;
   --bg: light-dark(#f4f4f6, #0f0f10);
-  --panel: light-dark(#ffffff, #1b1b1d);
-  --panel2: light-dark(#f4f4f6, #2c2c30);
+  --board: light-dark(#ffffff, #1b1b1d);
+  --dot: light-dark(#dedee3, #303034);
   --ink: light-dark(#1d1d1f, #f2f2f4);
   --soft: light-dark(#6e6e73, #9d9da3);
+  --faint: light-dark(#a1a1a6, #6e6e73);
   --line: light-dark(#e4e4e8, #2e2e32);
+  --line2: light-dark(#d2d2d7, #3d3d42);
+  --panel: light-dark(#ffffff, #1b1b1d);
+  --panel2: light-dark(#f4f4f6, #2c2c30);
+  --card: light-dark(#ffffff, #222225);
+  --btn: light-dark(#1d1d1f, #f2f2f4);
+  --onbtn: light-dark(#ffffff, #1d1d1f);
   --rose: #d4899c;
   --sand: #cfa865;
   --sage: #86b394;
   --sky: #7fa8d4;
   --lilac: #a294d1;
   --peach: #dc9a78;
+  --danger: light-dark(#b0485d, #e39aaa);
+  --paperink: #1d1d1f;
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 8px 24px -8px rgba(0, 0, 0, 0.12);
+  --shadow2: 0 2px 6px rgba(0, 0, 0, 0.06), 0 24px 48px -16px rgba(0, 0, 0, 0.22);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
 }
 
 body {
@@ -22,4 +43,5 @@ body {
   color: var(--ink);
   font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
   -webkit-font-smoothing: antialiased;
+  overflow-x: clip;
 }

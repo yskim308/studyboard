@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -9,23 +10,201 @@ import (
 	"path"
 	"strings"
 	"time"
+
+	"studyboard/internal/auth"
+	"studyboard/internal/db"
+	"studyboard/internal/model"
 )
 
-// New builds the HTTP handler with API routes and embedded SPA static serving.
-func New(staticFS fs.FS, logger *slog.Logger) http.Handler {
-	mux := http.NewServeMux()
-
-	mux.HandleFunc("GET /api/health", handleHealth)
-	mux.Handle("GET /", spaHandler(staticFS))
-
-	return requestLogger(logger, mux)
+type Server struct {
+	store  *db.Store
+	auth   *auth.Manager
+	logger *slog.Logger
+	mux    *http.ServeMux
 }
 
-func handleHealth(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]string{
+// New builds the HTTP handler with API routes and embedded SPA static serving.
+func New(store *db.Store, authMgr *auth.Manager, staticFS fs.FS, logger *slog.Logger) http.Handler {
+	s := &Server{
+		store:  store,
+		auth:   authMgr,
+		logger: logger,
+		mux:    http.NewServeMux(),
+	}
+
+	s.mux.HandleFunc("GET /api/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/me", s.handleMe)
+	s.mux.HandleFunc("POST /api/rooms", s.handleCreateRoom)
+	s.mux.HandleFunc("GET /api/rooms/{code}", s.handleGetRoom)
+	s.mux.HandleFunc("POST /api/rooms/{code}/join", s.handleJoinRoom)
+	s.mux.Handle("GET /", spaHandler(staticFS))
+
+	return requestLogger(logger, s.mux)
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{
 		"status": "ok",
 		"time":   time.Now().UTC().Format(time.RFC3339),
+	})
+}
+
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	uid := s.auth.EnsureUserID(w, r)
+	writeJSON(w, http.StatusOK, map[string]string{"id": uid})
+}
+
+type createRoomReq struct {
+	Name  string `json:"name"`
+	Color string `json:"color"`
+	Title string `json:"title"`
+}
+
+func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
+	var req createRoomReq
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_body", "Invalid JSON payload.")
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeErr(w, http.StatusBadRequest, "name_required", "Add your name first.")
+		return
+	}
+
+	uid := s.auth.EnsureUserID(w, r)
+	room, err := s.store.CreateRoom(uid, req.Title)
+	if err != nil {
+		s.logger.Error("create room", "err", err)
+		writeErr(w, http.StatusInternalServerError, "create_failed", "Couldn't create room right now.")
+		return
+	}
+
+	me, _, err := s.store.UpsertParticipant(room.Code, uid, name, req.Color)
+	if err != nil {
+		s.logger.Error("upsert creator", "err", err)
+		writeErr(w, http.StatusInternalServerError, "join_failed", "Couldn't join new room.")
+		return
+	}
+
+	snap, err := s.store.LoadSnapshot(room.Code)
+	if err != nil {
+		s.logger.Error("load snapshot", "err", err)
+		writeErr(w, http.StatusInternalServerError, "snapshot_failed", "Couldn't load room.")
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"code":     room.Code,
+		"me":       me,
+		"snapshot": snap,
+	})
+}
+
+func (s *Server) handleGetRoom(w http.ResponseWriter, r *http.Request) {
+	code := db.CanonicalCode(r.PathValue("code"))
+	if len(code) < 3 {
+		writeErr(w, http.StatusNotFound, "not_found", "Room does not exist.")
+		return
+	}
+
+	room, err := s.store.GetRoom(code)
+	if errors.Is(err, db.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "not_found", "Room does not exist.")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db_error", "Couldn't reach room.")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"exists": true,
+		"code":   room.Code,
+		"title":  room.Title,
+		"ended":  room.Ended,
+	})
+}
+
+type joinRoomReq struct {
+	Name  string `json:"name"`
+	Color string `json:"color"`
+}
+
+func (s *Server) handleJoinRoom(w http.ResponseWriter, r *http.Request) {
+	code := db.CanonicalCode(r.PathValue("code"))
+	if len(code) < 3 {
+		writeErr(w, http.StatusNotFound, "not_found", "Room does not exist.")
+		return
+	}
+
+	var req joinRoomReq
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_body", "Invalid JSON payload.")
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeErr(w, http.StatusBadRequest, "name_required", "Add your name first.")
+		return
+	}
+
+	room, err := s.store.GetRoom(code)
+	if errors.Is(err, db.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "not_found", "Room does not exist.")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db_error", "Couldn't reach room.")
+		return
+	}
+
+	uid := s.auth.EnsureUserID(w, r)
+	blocked, err := s.store.IsBlocked(room.Code, uid)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db_error", "Couldn't check room access.")
+		return
+	}
+	if blocked {
+		writeErr(w, http.StatusForbidden, "blocked", "The host removed you from this room.")
+		return
+	}
+
+	me, _, err := s.store.UpsertParticipant(room.Code, uid, name, model.SanitizeColor(req.Color))
+	if err != nil {
+		s.logger.Error("join room", "err", err)
+		writeErr(w, http.StatusInternalServerError, "join_failed", "Couldn't join room.")
+		return
+	}
+
+	snap, err := s.store.LoadSnapshot(room.Code)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "snapshot_failed", "Couldn't load room.")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"code":     room.Code,
+		"me":       me,
+		"snapshot": snap,
+	})
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	return json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(dst)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]string{
+		"code":  code,
+		"error": msg,
 	})
 }
 
