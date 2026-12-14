@@ -1,15 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { PAL, initial, prettyCode } from '../lib/constants';
+import { playDing } from '../lib/audio';
+import { PAL, initial, ls, prettyCode } from '../lib/constants';
 import { RoomSocket, type ConnectionStatus } from '../lib/ws';
 import type {
   BoardItem,
   CursorState,
   JoinResponse,
+  Lap,
   Participant,
   RemoteDrag,
   RoomSnapshot,
   Stroke,
+  TimerState,
 } from '../types';
+import { TimerSidebar } from './TimerSidebar';
 import { Whiteboard } from './Whiteboard';
 
 interface StudyRoomProps {
@@ -23,6 +27,12 @@ export function StudyRoom({ initialSession, onLeave }: StudyRoomProps) {
   const [remoteDrags, setRemoteDrags] = useState<Record<string, RemoteDrag>>({});
   const [status, setStatus] = useState<ConnectionStatus>('connecting');
   const [toast, setToast] = useState('');
+  const [clockOffsetMs, setClockOffsetMs] = useState(
+    () => (initialSession.snapshot.serverNow || Date.now()) - Date.now(),
+  );
+  const [muted, setMuted] = useState(() => ls.get<boolean>('muted', false));
+  const mutedRef = useRef(muted);
+  mutedRef.current = muted;
   const sockRef = useRef<RoomSocket | null>(null);
 
   const me = initialSession.me;
@@ -44,7 +54,12 @@ export function StudyRoom({ initialSession, onLeave }: StudyRoomProps) {
         switch (env.type) {
           case 'room:snapshot': {
             const p = env.payload as { snapshot: RoomSnapshot; cursors?: CursorState[] };
-            if (p?.snapshot) setSnap(p.snapshot);
+            if (p?.snapshot) {
+              setSnap(p.snapshot);
+              if (p.snapshot.serverNow) {
+                setClockOffsetMs(p.snapshot.serverNow - Date.now());
+              }
+            }
             if (Array.isArray(p?.cursors)) {
               const map: Record<string, CursorState> = {};
               p.cursors.forEach((c) => {
@@ -132,6 +147,27 @@ export function StudyRoom({ initialSession, onLeave }: StudyRoomProps) {
             });
             break;
           }
+          case 'timer:update': {
+            const p = env.payload as { timer: TimerState; serverNow?: number };
+            if (p.serverNow) setClockOffsetMs(p.serverNow - Date.now());
+            setSnap((prev) => ({
+              ...prev,
+              room: { ...prev.room, timer: p.timer },
+            }));
+            break;
+          }
+          case 'timer:ended': {
+            const p = env.payload as { timer: TimerState; lap: Lap; serverNow?: number };
+            if (p.serverNow) setClockOffsetMs(p.serverNow - Date.now());
+            setSnap((prev) => ({
+              ...prev,
+              room: { ...prev.room, timer: p.timer },
+              laps: { ...prev.laps, [`r${p.lap.round}`]: p.lap },
+            }));
+            playDing(mutedRef.current);
+            showToast(`Round ${p.lap.round} is done!`);
+            break;
+          }
         }
       },
       setStatus,
@@ -145,6 +181,7 @@ export function StudyRoom({ initialSession, onLeave }: StudyRoomProps) {
 
   const isHost = snap.room.owner === me.id;
   const canDraw = isHost || snap.room.set.draw !== 'host';
+  const canTimer = isHost || snap.room.set.timer !== 'host';
   const people = Object.values(snap.people).sort((a, b) => a.joined - b.joined);
   const onlineSet = new Set([...snap.onlineIds, me.id]);
 
@@ -246,7 +283,7 @@ export function StudyRoom({ initialSession, onLeave }: StudyRoomProps) {
         )}
       </header>
 
-      <div className="flex-1 min-h-0 flex">
+      <div className="flex-1 min-h-0 flex flex-col md:flex-row">
         <Whiteboard
           snap={snap}
           me={me}
@@ -278,6 +315,22 @@ export function StudyRoom({ initialSession, onLeave }: StudyRoomProps) {
           }
           onToast={showToast}
           modalOpen={false}
+        />
+        <TimerSidebar
+          snap={snap}
+          me={me}
+          canTimer={canTimer}
+          clockOffsetMs={clockOffsetMs}
+          muted={muted}
+          onToggleMute={() => {
+            setMuted((m) => {
+              ls.set('muted', !m);
+              return !m;
+            });
+          }}
+          send={send}
+          onOpenCheckin={(round) => showToast(`Check-in for round ${round} coming in Phase 6!`)}
+          onToast={showToast}
         />
       </div>
 

@@ -277,3 +277,67 @@ func TestWhiteboardItemsAndInk(t *testing.T) {
 		t.Fatalf("expected persisted stroke, got %+v", snap.Ink["sk_1"])
 	}
 }
+
+func TestServerAuthoritativeTimer(t *testing.T) {
+	h, store, _ := newTestServer(t)
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	res, err := http.Post(ts.URL+"/api/rooms", "application/json", strings.NewReader(`{"name":"Maya","color":"pink"}`))
+	if err != nil {
+		t.Fatalf("create room: %v", err)
+	}
+	defer res.Body.Close()
+	var created struct {
+		Code string `json:"code"`
+	}
+	_ = json.NewDecoder(res.Body).Decode(&created)
+	cookie := res.Cookies()[0]
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/rooms/" + created.Code
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	c, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Cookie": {cookie.String()}},
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = c.CloseNow() }()
+
+	_, _, _ = c.Read(ctx) // snapshot
+	_, _, _ = c.Read(ctx) // presence
+
+	// Start lap, then finish lap now
+	_ = c.Write(ctx, websocket.MessageText, []byte(`{"type":"timer:action","payload":{"action":"toggle"}}`))
+	_ = c.Write(ctx, websocket.MessageText, []byte(`{"type":"timer:action","payload":{"action":"finish"}}`))
+
+	gotEnded := false
+	for i := 0; i < 6; i++ {
+		_, data, err := c.Read(ctx)
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		var env hub.Envelope
+		_ = json.Unmarshal(data, &env)
+		if env.Type == "timer:ended" {
+			gotEnded = true
+			break
+		}
+	}
+	if !gotEnded {
+		t.Fatalf("expected timer:ended broadcast")
+	}
+
+	snap, err := store.LoadSnapshot(created.Code)
+	if err != nil {
+		t.Fatalf("load snapshot: %v", err)
+	}
+	if snap.Room.Timer.Status != "done" {
+		t.Fatalf("expected timer status done, got %q", snap.Room.Timer.Status)
+	}
+	if _, ok := snap.Laps["r1"]; !ok {
+		t.Fatalf("expected lap r1 to be persisted")
+	}
+}

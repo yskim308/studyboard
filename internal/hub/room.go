@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -42,8 +44,9 @@ type Room struct {
 	mgr  *Manager
 	snap model.RoomSnapshot
 
-	clients map[string]*Client
-	cursors map[string]Cursor
+	clients  map[string]*Client
+	cursors  map[string]Cursor
+	lapTimer *time.Timer
 
 	register   chan *Client
 	unregister chan *Client
@@ -110,6 +113,16 @@ func (r *Room) can(uid, perm string) bool {
 }
 
 func (r *Room) run() {
+	// Restore running timer if room was reloaded mid-lap.
+	if r.snap.Room.Timer.Status == "running" {
+		rem := r.snap.Room.Timer.EndsAt - time.Now().UnixMilli()
+		if rem <= 0 {
+			r.finishCurrentLap()
+		} else {
+			r.scheduleTimer(time.Duration(rem) * time.Millisecond)
+		}
+	}
+
 	for {
 		select {
 		case c := <-r.register:
@@ -145,6 +158,7 @@ func (r *Room) run() {
 			fn()
 
 		case <-r.stopCh:
+			r.cancelTimer()
 			for id, c := range r.clients {
 				delete(r.clients, id)
 				close(c.send)
@@ -467,7 +481,163 @@ func (r *Room) handleMessage(c *Client, env Envelope) {
 		delete(r.snap.Ink, st.ID)
 		_ = r.mgr.store.DeleteStroke(r.snap.Room.Code, st.ID)
 		r.broadcast("ink:delete", map[string]string{"id": st.ID}, "")
+
+	case "timer:action":
+		r.handleTimerAction(c, env.Payload)
 	}
+}
+
+func (r *Room) cancelTimer() {
+	if r.lapTimer != nil {
+		r.lapTimer.Stop()
+		r.lapTimer = nil
+	}
+}
+
+func (r *Room) scheduleTimer(d time.Duration) {
+	r.cancelTimer()
+	if d < 0 {
+		d = 0
+	}
+	r.lapTimer = time.AfterFunc(d, func() {
+		r.do(r.finishCurrentLap)
+	})
+}
+
+func (r *Room) finishCurrentLap() {
+	t := &r.snap.Room.Timer
+	if t.Status != "running" {
+		return
+	}
+	r.cancelTimer()
+	now := time.Now().UnixMilli()
+	t.Status = "done"
+	t.Left = 0
+	t.EndsAt = 0
+
+	mins := max(1, int(math.Round(float64(t.Dur)/60000.0)))
+	lap := model.Lap{
+		Round:   max(1, t.Round),
+		Minutes: mins,
+		At:      now,
+	}
+	r.snap.Laps[fmt.Sprintf("r%d", lap.Round)] = lap
+	_ = r.mgr.store.UpdateRoom(r.snap.Room)
+	_ = r.mgr.store.SaveLap(r.snap.Room.Code, lap)
+
+	r.broadcast("timer:ended", map[string]any{
+		"timer":     r.snap.Room.Timer,
+		"lap":       lap,
+		"serverNow": now,
+	}, "")
+}
+
+func (r *Room) handleTimerAction(c *Client, raw json.RawMessage) {
+	if !r.can(c.uid, "timer") {
+		return
+	}
+	var p struct {
+		Action  string `json:"action"`
+		Minutes int    `json:"minutes"`
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return
+	}
+
+	t := &r.snap.Room.Timer
+	now := time.Now().UnixMilli()
+	base := t.Base
+	if base <= 0 {
+		base = 1500000
+		t.Base = base
+	}
+
+	switch p.Action {
+	case "toggle":
+		switch t.Status {
+		case "idle":
+			left := t.Left
+			if left <= 0 {
+				left = base
+			}
+			t.Status = "running"
+			t.EndsAt = now + left
+			r.scheduleTimer(time.Duration(left) * time.Millisecond)
+		case "running":
+			r.cancelTimer()
+			t.Status = "paused"
+			t.Left = max(int64(0), t.EndsAt-now)
+			t.EndsAt = 0
+		case "paused":
+			left := max(int64(0), t.Left)
+			t.Status = "running"
+			t.EndsAt = now + left
+			r.scheduleTimer(time.Duration(left) * time.Millisecond)
+		case "done":
+			t.Round = max(1, t.Round) + 1
+			t.Status = "running"
+			t.Dur = base
+			t.Left = base
+			t.EndsAt = now + base
+			r.scheduleTimer(time.Duration(base) * time.Millisecond)
+		}
+
+	case "plus1":
+		if t.Status == "done" {
+			return
+		}
+		t.Dur += 60000
+		if t.Status == "running" {
+			t.EndsAt += 60000
+			r.scheduleTimer(time.Duration(max(int64(0), t.EndsAt-now)) * time.Millisecond)
+		} else {
+			t.Left += 60000
+		}
+
+	case "reset":
+		r.cancelTimer()
+		t.Status = "idle"
+		t.Dur = base
+		t.Left = base
+		t.EndsAt = 0
+
+	case "finish":
+		if t.Status != "running" && t.Status != "paused" {
+			return
+		}
+		var left int64
+		if t.Status == "running" {
+			left = max(int64(0), t.EndsAt-now)
+		} else {
+			left = max(int64(0), t.Left)
+		}
+		t.Dur = max(int64(60000), t.Dur-left)
+		t.Status = "running"
+		r.finishCurrentLap()
+		return
+
+	case "setLen":
+		if t.Status == "running" {
+			return
+		}
+		mins := clampInt(p.Minutes, 1, 180)
+		ms := int64(mins) * 60000
+		t.Base = ms
+		if t.Status != "done" {
+			t.Status = "idle"
+			t.Dur = ms
+			t.Left = ms
+			t.EndsAt = 0
+		}
+	default:
+		return
+	}
+
+	_ = r.mgr.store.UpdateRoom(r.snap.Room)
+	r.broadcast("timer:update", map[string]any{
+		"timer":     r.snap.Room.Timer,
+		"serverNow": now,
+	}, "")
 }
 
 // ServeClient attaches a WebSocket connection to this room until disconnect or context cancellation.
