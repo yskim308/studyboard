@@ -207,3 +207,73 @@ func TestWebSocketPresenceAndCursors(t *testing.T) {
 		t.Fatalf("expected Leo to receive Maya's cursor update")
 	}
 }
+
+func TestWhiteboardItemsAndInk(t *testing.T) {
+	h, store, _ := newTestServer(t)
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	res, err := http.Post(ts.URL+"/api/rooms", "application/json", strings.NewReader(`{"name":"Maya","color":"pink"}`))
+	if err != nil {
+		t.Fatalf("create room: %v", err)
+	}
+	defer res.Body.Close()
+	var created struct {
+		Code string `json:"code"`
+		Me   struct {
+			ID string `json:"id"`
+		} `json:"me"`
+	}
+	_ = json.NewDecoder(res.Body).Decode(&created)
+	cookie := res.Cookies()[0]
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/rooms/" + created.Code
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	c, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Cookie": {cookie.String()}},
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = c.CloseNow() }()
+
+	// Drain initial snapshot + presence
+	_, _, _ = c.Read(ctx)
+	_, _, _ = c.Read(ctx)
+
+	// Add a sticky note, update card tasks, and add an ink stroke
+	_ = c.Write(ctx, websocket.MessageText, []byte(`{"type":"item:add","payload":{"id":"st_1","kind":"sticky","x":200,"y":150,"c":"sun","text":"hello"}}`))
+	_ = c.Write(ctx, websocket.MessageText, []byte(`{"type":"card:tasks","payload":{"tasks":[{"id":"t1","t":"Read ch 4","done":true,"dr":1}]}}`))
+	_ = c.Write(ctx, websocket.MessageText, []byte(`{"type":"ink:add","payload":{"id":"sk_1","c":"ink","w":5,"hl":false,"pts":[10,10,50,50]}}`))
+
+	// Wait for the 3 broadcasts
+	seen := map[string]bool{}
+	for i := 0; i < 6 && len(seen) < 3; i++ {
+		_, data, err := c.Read(ctx)
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		var env hub.Envelope
+		_ = json.Unmarshal(data, &env)
+		if env.Type == "item:upsert" || env.Type == "ink:add" {
+			seen[env.Type+":"+string(env.Payload[:min(24, len(env.Payload))])] = true
+		}
+	}
+
+	snap, err := store.LoadSnapshot(created.Code)
+	if err != nil {
+		t.Fatalf("load snapshot: %v", err)
+	}
+	if snap.Items["st_1"].Text != "hello" {
+		t.Fatalf("expected persisted sticky note, got %+v", snap.Items["st_1"])
+	}
+	card := snap.Items["card-"+created.Me.ID]
+	if len(card.Tasks) != 1 || !card.Tasks[0].Done {
+		t.Fatalf("expected persisted task, got %+v", card.Tasks)
+	}
+	if len(snap.Ink["sk_1"].Points) != 4 {
+		t.Fatalf("expected persisted stroke, got %+v", snap.Ink["sk_1"])
+	}
+}

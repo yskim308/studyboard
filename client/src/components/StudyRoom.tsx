@@ -1,7 +1,16 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { PAL, initial, prettyCode } from '../lib/constants';
 import { RoomSocket, type ConnectionStatus } from '../lib/ws';
-import type { BoardItem, CursorState, JoinResponse, Participant, RoomSnapshot } from '../types';
+import type {
+  BoardItem,
+  CursorState,
+  JoinResponse,
+  Participant,
+  RemoteDrag,
+  RoomSnapshot,
+  Stroke,
+} from '../types';
+import { Whiteboard } from './Whiteboard';
 
 interface StudyRoomProps {
   initialSession: JoinResponse;
@@ -11,18 +20,22 @@ interface StudyRoomProps {
 export function StudyRoom({ initialSession, onLeave }: StudyRoomProps) {
   const [snap, setSnap] = useState<RoomSnapshot>(initialSession.snapshot);
   const [cursors, setCursors] = useState<Record<string, CursorState>>({});
+  const [remoteDrags, setRemoteDrags] = useState<Record<string, RemoteDrag>>({});
   const [status, setStatus] = useState<ConnectionStatus>('connecting');
   const [toast, setToast] = useState('');
   const sockRef = useRef<RoomSocket | null>(null);
-  const lastCursorSent = useRef(0);
 
   const me = initialSession.me;
   const code = initialSession.code;
 
-  function showToast(msg: string) {
+  const showToast = useCallback((msg: string) => {
     setToast(msg);
     window.setTimeout(() => setToast((cur) => (cur === msg ? '' : cur)), 2800);
-  }
+  }, []);
+
+  const send = useCallback((type: string, payload?: unknown) => {
+    sockRef.current?.send(type, payload);
+  }, []);
 
   useEffect(() => {
     const sock = new RoomSocket(
@@ -69,6 +82,56 @@ export function StudyRoom({ initialSession, onLeave }: StudyRoomProps) {
             });
             break;
           }
+          case 'item:upsert': {
+            const it = env.payload as BoardItem;
+            setSnap((prev) => ({
+              ...prev,
+              items: { ...prev.items, [it.id]: it },
+            }));
+            setRemoteDrags((prev) => {
+              if (!prev[it.id]) return prev;
+              const next = { ...prev };
+              delete next[it.id];
+              return next;
+            });
+            break;
+          }
+          case 'item:delete': {
+            const p = env.payload as { id: string };
+            setSnap((prev) => {
+              const items = { ...prev.items };
+              delete items[p.id];
+              return { ...prev, items };
+            });
+            break;
+          }
+          case 'item:drag': {
+            const d = env.payload as RemoteDrag & { done?: boolean };
+            setRemoteDrags((prev) => {
+              const next = { ...prev };
+              if (d.done) delete next[d.id];
+              else next[d.id] = { uid: d.uid, id: d.id, x: d.x, y: d.y };
+              return next;
+            });
+            break;
+          }
+          case 'ink:add': {
+            const st = env.payload as Stroke;
+            setSnap((prev) => ({
+              ...prev,
+              ink: { ...prev.ink, [st.id]: st },
+            }));
+            break;
+          }
+          case 'ink:delete': {
+            const p = env.payload as { id: string };
+            setSnap((prev) => {
+              const ink = { ...prev.ink };
+              delete ink[p.id];
+              return { ...prev, ink };
+            });
+            break;
+          }
         }
       },
       setStatus,
@@ -80,28 +143,15 @@ export function StudyRoom({ initialSession, onLeave }: StudyRoomProps) {
     };
   }, [code]);
 
+  const isHost = snap.room.owner === me.id;
+  const canDraw = isHost || snap.room.set.draw !== 'host';
   const people = Object.values(snap.people).sort((a, b) => a.joined - b.joined);
   const onlineSet = new Set([...snap.onlineIds, me.id]);
-
-  function handlePointerMove(e: React.PointerEvent<HTMLDivElement>) {
-    const now = Date.now();
-    if (now - lastCursorSent.current < 50) return;
-    lastCursorSent.current = now;
-    const rect = e.currentTarget.getBoundingClientRect();
-    sockRef.current?.send('cursor', {
-      x: Math.round(e.clientX - rect.left),
-      y: Math.round(e.clientY - rect.top),
-    });
-  }
-
-  function handlePointerLeave() {
-    sockRef.current?.send('cursor', { clear: true });
-  }
 
   return (
     <div className="h-screen flex flex-col" style={{ background: 'var(--bg)' }}>
       <header
-        className="flex items-center gap-2.5 px-4 py-2 border-b flex-wrap"
+        className="flex items-center gap-2.5 px-4 py-2 border-b flex-wrap shrink-0"
         style={{ background: 'var(--panel)', borderColor: 'var(--line)' }}
       >
         <div className="flex items-center gap-2 font-bold text-base">
@@ -139,18 +189,18 @@ export function StudyRoom({ initialSession, onLeave }: StudyRoomProps) {
         <div className="flex items-center ml-auto pl-2">
           {people.slice(0, 9).map((p) => {
             const isOnline = onlineSet.has(p.id);
-            const isHost = snap.room.owner === p.id;
+            const host = snap.room.owner === p.id;
             return (
               <span
                 key={p.id}
-                title={`${p.name}${p.id === me.id ? ' (you)' : ''}${isHost ? ' · host' : ''}`}
+                title={`${p.name}${p.id === me.id ? ' (you)' : ''}${host ? ' · host' : ''}`}
                 className="relative w-[30px] h-[30px] rounded-full grid place-items-center text-[13px] font-semibold -ml-1.5 border-2"
                 style={{
                   background: PAL[p.color],
                   color: 'var(--paperink)',
                   borderColor: 'var(--panel)',
                   opacity: isOnline ? 1 : 0.45,
-                  boxShadow: isHost ? '0 0 0 2px var(--sand)' : undefined,
+                  boxShadow: host ? '0 0 0 2px var(--sand)' : undefined,
                 }}
               >
                 {initial(p.name)}
@@ -163,6 +213,18 @@ export function StudyRoom({ initialSession, onLeave }: StudyRoomProps) {
               </span>
             );
           })}
+          {people.length > 9 && (
+            <span
+              className="w-[30px] h-[30px] rounded-full grid place-items-center text-xs font-semibold -ml-1.5 border-2"
+              style={{
+                background: '#8a7fa3',
+                color: 'var(--paperink)',
+                borderColor: 'var(--panel)',
+              }}
+            >
+              +{people.length - 9}
+            </span>
+          )}
         </div>
 
         <button
@@ -184,50 +246,39 @@ export function StudyRoom({ initialSession, onLeave }: StudyRoomProps) {
         )}
       </header>
 
-      <div
-        className="relative flex-1 overflow-hidden m-4 rounded-[14px] border"
-        style={{
-          background:
-            'var(--board) radial-gradient(var(--dot) 1.2px, transparent 1.4px) 0 0 / 24px 24px',
-          borderColor: 'var(--line)',
-        }}
-        onPointerMove={handlePointerMove}
-        onPointerLeave={handlePointerLeave}
-      >
-        <div className="absolute inset-0 grid place-items-center pointer-events-none select-none">
-          <div className="text-center space-y-1">
-            <p className="font-semibold text-base">Live WebSocket room connected</p>
-            <p className="text-sm" style={{ color: 'var(--soft)' }}>
-              Open this room in a second tab to see live cursors &amp; presence. Whiteboard tools arrive next in Phase 4.
-            </p>
-          </div>
-        </div>
-
-        <div className="absolute inset-0 pointer-events-none z-50">
-          {Object.values(cursors).map((c) => (
-            <div
-              key={c.connId}
-              className="absolute left-0 top-0 transition-transform duration-75 ease-linear"
-              style={{ transform: `translate(${c.x}px, ${c.y}px)` }}
-            >
-              <svg width="20" height="20" viewBox="0 0 20 20">
-                <path
-                  d="M2 2l6 16 2.4-6.6L17 9z"
-                  fill={PAL[c.color]}
-                  stroke="#fff"
-                  strokeWidth="1.6"
-                  strokeLinejoin="round"
-                />
-              </svg>
-              <span
-                className="absolute left-3.5 top-3.5 text-xs font-semibold px-1.5 py-0.5 rounded-md whitespace-nowrap"
-                style={{ background: PAL[c.color], color: 'var(--paperink)' }}
-              >
-                {c.name || 'Someone'}
-              </span>
-            </div>
-          ))}
-        </div>
+      <div className="flex-1 min-h-0 flex">
+        <Whiteboard
+          snap={snap}
+          me={me}
+          cursors={cursors}
+          remoteDrags={remoteDrags}
+          canDraw={canDraw}
+          isHost={isHost}
+          curRound={Math.max(1, snap.room.timer.round || 1)}
+          send={send}
+          onLocalItemUpsert={(item) =>
+            setSnap((prev) => ({ ...prev, items: { ...prev.items, [item.id]: item } }))
+          }
+          onLocalItemDelete={(id) =>
+            setSnap((prev) => {
+              const items = { ...prev.items };
+              delete items[id];
+              return { ...prev, items };
+            })
+          }
+          onLocalInkAdd={(st) =>
+            setSnap((prev) => ({ ...prev, ink: { ...prev.ink, [st.id]: st } }))
+          }
+          onLocalInkDelete={(id) =>
+            setSnap((prev) => {
+              const ink = { ...prev.ink };
+              delete ink[id];
+              return { ...prev, ink };
+            })
+          }
+          onToast={showToast}
+          modalOpen={false}
+        />
       </div>
 
       {toast && (
