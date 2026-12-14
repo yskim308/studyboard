@@ -341,3 +341,87 @@ func TestServerAuthoritativeTimer(t *testing.T) {
 		t.Fatalf("expected lap r1 to be persisted")
 	}
 }
+
+func TestCheckinHostSettingsAndKick(t *testing.T) {
+	h, store, _ := newTestServer(t)
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	// Create room as Maya (host)
+	res1, _ := http.Post(ts.URL+"/api/rooms", "application/json", strings.NewReader(`{"name":"Maya","color":"pink"}`))
+	defer res1.Body.Close()
+	var created struct {
+		Code string `json:"code"`
+		Me   struct {
+			ID string `json:"id"`
+		} `json:"me"`
+	}
+	_ = json.NewDecoder(res1.Body).Decode(&created)
+	mayaCookie := res1.Cookies()[0]
+
+	// Join as Leo
+	res2, _ := http.Post(ts.URL+"/api/rooms/"+created.Code+"/join", "application/json", strings.NewReader(`{"name":"Leo","color":"sky"}`))
+	defer res2.Body.Close()
+	var leo struct {
+		Me struct {
+			ID string `json:"id"`
+		} `json:"me"`
+	}
+	_ = json.NewDecoder(res2.Body).Decode(&leo)
+	leoCookie := res2.Cookies()[0]
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/rooms/" + created.Code
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	cMaya, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: http.Header{"Cookie": {mayaCookie.String()}}})
+	if err != nil {
+		t.Fatalf("dial maya: %v", err)
+	}
+	defer func() { _ = cMaya.CloseNow() }()
+
+	cLeo, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: http.Header{"Cookie": {leoCookie.String()}}})
+	if err != nil {
+		t.Fatalf("dial leo: %v", err)
+	}
+	defer func() { _ = cLeo.CloseNow() }()
+
+	// Maya saves check-in, updates room title & locks timer, then kicks Leo and wraps session
+	_ = cMaya.Write(ctx, websocket.MessageText, []byte(`{"type":"checkin:save","payload":{"round":1,"mood":5,"focus":4,"tags":["🔥 In the zone"],"note":"crushed it","done":2}}`))
+	_ = cMaya.Write(ctx, websocket.MessageText, []byte(`{"type":"room:settings","payload":{"title":"Finals Week","set":{"timer":"host"}}}`))
+	_ = cMaya.Write(ctx, websocket.MessageText, []byte(`{"type":"room:kick","payload":{"userId":"`+leo.Me.ID+`"}}`))
+	_ = cMaya.Write(ctx, websocket.MessageText, []byte(`{"type":"room:wrap"}`))
+
+	gotKicked := false
+	for i := 0; i < 12; i++ {
+		_, data, err := cLeo.Read(ctx)
+		if err != nil {
+			break
+		}
+		var env hub.Envelope
+		_ = json.Unmarshal(data, &env)
+		if env.Type == "room:kicked" {
+			gotKicked = true
+			break
+		}
+	}
+	if !gotKicked {
+		t.Fatalf("expected Leo to receive room:kicked")
+	}
+
+	// Give server a moment to persist wrap
+	time.Sleep(50 * time.Millisecond)
+	snap, err := store.LoadSnapshot(created.Code)
+	if err != nil {
+		t.Fatalf("load snapshot: %v", err)
+	}
+	if snap.Room.Title != "Finals Week" || snap.Room.Set.Timer != "host" || !snap.Room.Ended {
+		t.Fatalf("unexpected room state: %+v", snap.Room)
+	}
+	if ci, ok := snap.Checkins[created.Me.ID+"_r1"]; !ok || ci.Mood != 5 || ci.Note != "crushed it" {
+		t.Fatalf("expected persisted checkin, got %+v", snap.Checkins)
+	}
+	if len(snap.Blocked) != 1 || snap.Blocked[0].ID != leo.Me.ID {
+		t.Fatalf("expected Leo in blocked list, got %+v", snap.Blocked)
+	}
+}

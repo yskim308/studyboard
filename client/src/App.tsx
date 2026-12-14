@@ -13,13 +13,13 @@ function readCodeFromURL(): string {
 }
 
 export function App() {
-  const [session, setSession] = useState<JoinResponse | null>(null);
+  const [session, setSession] = useState<{ res: JoinResponse; fresh: boolean } | null>(null);
   const [lobbyError, setLobbyError] = useState('');
   const [initialCode] = useState(readCodeFromURL);
 
-  function handleEntered(res: JoinResponse) {
+  function handleEntered(res: JoinResponse, fresh: boolean) {
     setLobbyError('');
-    setSession(res);
+    setSession({ res, fresh });
     try {
       history.replaceState(null, '', `/r/${res.code}`);
     } catch {
@@ -42,10 +42,16 @@ export function App() {
       <Lobby
         initialCode={initialCode}
         initialError={lobbyError}
-        onEntered={(res) => handleEntered(res)}
+        onEntered={handleEntered}
       />
     );
   }
 
-  return <StudyRoom initialSession={session} onLeave={handleLeave} />;
+  return (
+    <StudyRoom
+      initialSession={session.res}
+      freshRoom={session.fresh}
+      onLeave={handleLeave}
+    />
+  );
 }

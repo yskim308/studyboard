@@ -27,6 +27,16 @@ var validStickers = []string{
 	"🌈", "💡", "🐱", "🍀", "🧠", "🏆", "🍓", "✏️",
 }
 
+var validTags = []string{
+	"🔥 In the zone",
+	"🧠 Learned a lot",
+	"✅ Got stuff done",
+	"📱 Distracted",
+	"😴 Sleepy",
+	"🤝 Helped a pal",
+	"☕ Need a break",
+}
+
 type Client struct {
 	id   string
 	uid  string
@@ -484,7 +494,222 @@ func (r *Room) handleMessage(c *Client, env Envelope) {
 
 	case "timer:action":
 		r.handleTimerAction(c, env.Payload)
+
+	case "checkin:save":
+		r.handleCheckinSave(c, env.Payload)
+
+	case "room:settings":
+		r.handleRoomSettings(c, env.Payload)
+
+	case "room:kick":
+		r.handleRoomKick(c, env.Payload)
+
+	case "room:unblock":
+		r.handleRoomUnblock(c, env.Payload)
+
+	case "ink:clear":
+		if !r.isHost(c.uid) {
+			return
+		}
+		r.snap.Ink = map[string]model.Stroke{}
+		_ = r.mgr.store.ClearStrokes(r.snap.Room.Code)
+		r.broadcast("ink:clear", nil, "")
+
+	case "room:wrap":
+		if !r.can(c.uid, "wrap") {
+			return
+		}
+		now := time.Now().UnixMilli()
+		if r.snap.Room.Timer.Status == "running" {
+			r.cancelTimer()
+			r.snap.Room.Timer.Status = "paused"
+			r.snap.Room.Timer.Left = max(int64(0), r.snap.Room.Timer.EndsAt-now)
+			r.snap.Room.Timer.EndsAt = 0
+		}
+		r.snap.Room.Ended = true
+		r.snap.Room.EndedAt = now
+		_ = r.mgr.store.UpdateRoom(r.snap.Room)
+		r.broadcast("room:update", map[string]any{
+			"room":      r.snap.Room,
+			"blocked":   r.snap.Blocked,
+			"serverNow": now,
+		}, "")
+
+	case "room:reopen":
+		if !r.can(c.uid, "wrap") {
+			return
+		}
+		r.snap.Room.Ended = false
+		_ = r.mgr.store.UpdateRoom(r.snap.Room)
+		r.broadcast("room:update", map[string]any{
+			"room":      r.snap.Room,
+			"blocked":   r.snap.Blocked,
+			"serverNow": time.Now().UnixMilli(),
+		}, "")
 	}
+}
+
+func (r *Room) handleCheckinSave(c *Client, raw json.RawMessage) {
+	var p struct {
+		Round int      `json:"round"`
+		Mood  int      `json:"mood"`
+		Focus int      `json:"focus"`
+		Tags  []string `json:"tags"`
+		Note  string   `json:"note"`
+		Done  int      `json:"done"`
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return
+	}
+	if p.Round < 1 || p.Mood < 1 || p.Mood > 5 {
+		return
+	}
+	tags := make([]string, 0, len(p.Tags))
+	for _, t := range p.Tags {
+		if slices.Contains(validTags, t) && !slices.Contains(tags, t) {
+			tags = append(tags, t)
+		}
+	}
+	ci := model.Checkin{
+		ID:        fmt.Sprintf("%s_r%d", c.uid, p.Round),
+		By:        c.uid,
+		Round:     p.Round,
+		Mood:      clampInt(p.Mood, 1, 5),
+		Focus:     clampInt(p.Focus, 1, 5),
+		Tags:      tags,
+		Note:      trimRunes(strings.TrimSpace(p.Note), 120),
+		DoneCount: max(0, p.Done),
+		At:        time.Now().UnixMilli(),
+	}
+	r.snap.Checkins[ci.ID] = ci
+	_ = r.mgr.store.SaveCheckin(r.snap.Room.Code, ci)
+	r.broadcast("checkin:upsert", ci, "")
+}
+
+func (r *Room) handleRoomSettings(c *Client, raw json.RawMessage) {
+	if !r.isHost(c.uid) {
+		return
+	}
+	var p struct {
+		Title *string `json:"title"`
+		Owner *string `json:"owner"`
+		Set   *struct {
+			Timer *string `json:"timer"`
+			Wrap  *string `json:"wrap"`
+			Draw  *string `json:"draw"`
+		} `json:"set"`
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return
+	}
+	if p.Title != nil {
+		r.snap.Room.Title = trimRunes(strings.TrimSpace(*p.Title), 40)
+	}
+	if p.Owner != nil {
+		if _, ok := r.snap.People[*p.Owner]; ok {
+			r.snap.Room.Owner = *p.Owner
+		}
+	}
+	if p.Set != nil {
+		if p.Set.Timer != nil {
+			r.snap.Room.Set.Timer = sanitizePerm(*p.Set.Timer)
+		}
+		if p.Set.Wrap != nil {
+			r.snap.Room.Set.Wrap = sanitizePerm(*p.Set.Wrap)
+		}
+		if p.Set.Draw != nil {
+			r.snap.Room.Set.Draw = sanitizePerm(*p.Set.Draw)
+		}
+	}
+	_ = r.mgr.store.UpdateRoom(r.snap.Room)
+	r.broadcast("room:update", map[string]any{
+		"room":      r.snap.Room,
+		"blocked":   r.snap.Blocked,
+		"serverNow": time.Now().UnixMilli(),
+	}, "")
+}
+
+func (r *Room) handleRoomKick(c *Client, raw json.RawMessage) {
+	if !r.isHost(c.uid) {
+		return
+	}
+	var p struct {
+		UserID string `json:"userId"`
+	}
+	if err := json.Unmarshal(raw, &p); err != nil || p.UserID == "" || p.UserID == c.uid {
+		return
+	}
+	name := "Someone"
+	if person, ok := r.snap.People[p.UserID]; ok {
+		name = person.Name
+	}
+	_ = r.mgr.store.BlockUser(r.snap.Room.Code, p.UserID, name)
+	delete(r.snap.People, p.UserID)
+	delete(r.snap.Items, "card-"+p.UserID)
+
+	filtered := make([]model.BlockedUser, 0, len(r.snap.Blocked)+1)
+	for _, b := range r.snap.Blocked {
+		if b.ID != p.UserID {
+			filtered = append(filtered, b)
+		}
+	}
+	filtered = append(filtered, model.BlockedUser{ID: p.UserID, Name: name})
+	r.snap.Blocked = filtered
+
+	// Disconnect active sockets belonging to the kicked user.
+	for _, cl := range r.clients {
+		if cl.uid == p.UserID {
+			r.sendTo(cl, "room:kicked", map[string]string{
+				"reason": "The host removed you from this room.",
+			})
+			go func(conn *websocket.Conn) {
+				time.Sleep(50 * time.Millisecond)
+				_ = conn.Close(websocket.StatusPolicyViolation, "removed by host")
+			}(cl.conn)
+		}
+	}
+
+	r.broadcast("participant:removed", map[string]string{
+		"userId": p.UserID,
+		"cardId": "card-" + p.UserID,
+	}, "")
+	r.broadcast("room:update", map[string]any{
+		"room":      r.snap.Room,
+		"blocked":   r.snap.Blocked,
+		"serverNow": time.Now().UnixMilli(),
+	}, "")
+}
+
+func (r *Room) handleRoomUnblock(c *Client, raw json.RawMessage) {
+	if !r.isHost(c.uid) {
+		return
+	}
+	var p struct {
+		UserID string `json:"userId"`
+	}
+	if err := json.Unmarshal(raw, &p); err != nil || p.UserID == "" {
+		return
+	}
+	_ = r.mgr.store.UnblockUser(r.snap.Room.Code, p.UserID)
+	filtered := make([]model.BlockedUser, 0, len(r.snap.Blocked))
+	for _, b := range r.snap.Blocked {
+		if b.ID != p.UserID {
+			filtered = append(filtered, b)
+		}
+	}
+	r.snap.Blocked = filtered
+	r.broadcast("room:update", map[string]any{
+		"room":      r.snap.Room,
+		"blocked":   r.snap.Blocked,
+		"serverNow": time.Now().UnixMilli(),
+	}, "")
+}
+
+func sanitizePerm(v string) string {
+	if v == "host" {
+		return "host"
+	}
+	return "all"
 }
 
 func (r *Room) cancelTimer() {
